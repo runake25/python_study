@@ -10,27 +10,41 @@ You lost the morning, so the order is NN2 first (it's the one with a deadline), 
 
 **Where:** `runake25/feed-recovery` → `feed/__init__.py`, `feed/book.py`, `tests/test_book.py`.
 
-**Read first:** GUIDE.md §2 (feed source), §5 (fixed design choices: book, diffs, incremental hash, one choke point, self-check), §12 traps 1, 7, 14.
+> **Updated 30 Nov for GUIDE v2.3.** The spec is `GUIDE.md`, which now holds every decision and its reason. `ARCHITECTURE.md` lists only open questions and milestone status.
 
-**Learn from (tools):** [`hashlib` BLAKE2](https://docs.python.org/3/library/hashlib.html#blake2) for the 8-byte digest (`digest_size=8`), [`struct`](https://docs.python.org/3/library/struct.html) for packing a level, `random.Random(seed)` for the seeded generator.
+**Read first (in `feed-recovery/GUIDE.md`, all in §5 unless stated):**
+| What | Where |
+|---|---|
+| **The hash formula** `H = Σ h(side, price, qty) mod 2^64`, the `& 0xFFFF…` wrap, when to do a full recompute | §5 "Incremental book hash", line 126 |
+| The four `set_level` cases, `MappingProxyType`, no `await` | §5 "One choke point", line 127 |
+| The 100-tick self-check | §5 "Self-check", line 140 |
+| What "done" means | §9 table, row M0, line 245 |
+| Traps | §12 traps 1 (`hash()` is randomized), 7 (deep levels), 14 (choke point), line 310 |
+| Feed generator rules | §2 "Generator rules", line 39 |
 
-**Build:**
-- Integer prices (ticks) and integer quantities. **No floats.**
-- A book with two sides (bid, ask). One method, `set_level(side, price, qty)`, updates the stored level **and** the running hash together. `qty == 0` deletes the level. Nothing else writes level storage. No `await` inside it.
-- Incremental hash: `H = Σ h(side, price, qty) mod 2**64`, where `h` = 8-byte `blake2b` of the packed level (`struct`, little-endian). On a change: subtract the old level's `h` (if it existed), add the new one (if qty > 0).
-- `full_hash()`: recompute from scratch over all levels.
-- Seeded generator: fixed mid price, 1,000 price levels per side created at startup; each tick yields a diff of 1–10 `(side, price, new_qty)` entries, **only within the top 20 levels per side**. Same seed → same sequence.
-- `apply(diff)` goes through `set_level` only.
+**Learn from (tools):** [`hashlib` BLAKE2](https://docs.python.org/3/library/hashlib.html#blake2) for the 8-byte digest (`digest_size=8`), [`struct`](https://docs.python.org/3/library/struct.html) for packing a level, [`types.MappingProxyType`](https://docs.python.org/3/library/types.html#types.MappingProxyType), `random.Random(seed)` for the seeded generator.
 
-**Done when (GUIDE M0, word for word):** After 100k diffs, the incremental hash equals a full recompute at every step.
+**The names are already fixed by `tests/test_book.py`.** It imports `BID`, `ASK`, `OrderBook`, `FeedGenerator` and uses `book.levels`, `book._levels`, `book.hash`, `book.full_hash()`, `book.set_level()`, `book.apply()`, `gen.seed_book(book)`, `gen.next_diff()`, `gen.mid`, `gen.top`, `gen.depth`, and `FeedGenerator(seed, depth=..., top=...)`. The class is named `OrderBook` (decided 26 Nov; the tests were updated to match).
 
-**Tests that must exist and pass:**
+**Build, in this order** (one step at a time with the tutor; run the tests after each):
+1. **Book state.** What a new, empty `OrderBook` stores, and the starting value of each piece. Integer prices (ticks) and quantities, **no floats**.
+2. **`h(side, price, qty)`.** Pack with the pre-compiled `struct.Struct('<Bqq')`, then 8-byte `blake2b`, read as an unsigned 64-bit int. Hash the *level*, never the diff.
+3. **`set_level(side, price, qty)`.** The only writer of `_levels`. Four cases: new, update (equal qty → return early), delete, delete-missing (return early). Every hash update is wrapped with `& 0xFFFFFFFFFFFFFFFF`. No `await`. Decide what a bad side or `qty < 0` does (the tests expect `ValueError`).
+4. **`full_hash()` and `levels`.** Recompute from scratch over all levels; expose `_levels` only as a read-only `MappingProxyType`; make the class a `@dataclass(slots=True)`.
+5. **`FeedGenerator(seed)`.** Fixed mid, 1,000 levels per side seeded via `seed_book`; `next_diff()` returns a `Diff` of 1–10 **distinct** levels, **only within the top 20 per side** (GUIDE §2). Same seed → same sequence.
+6. **`apply(diff)`.** Goes through `set_level` only.
+7. **Green:** `pytest`, `ruff check .`, `mypy --strict feed/`.
+
+**Done when (GUIDE v2.2, M0):** After 100k diffs, the incremental hash equals a full recompute at every step; same-seed determinism and different-seed divergence tests pass; direct external writes via the read-only view raise `TypeError`, and a test mutating `_levels` directly is caught by full recompute.
+
+**Tests that must exist and pass** (all already in `tests/test_book.py`):
 1. 100k diffs from a seeded generator: `book.hash == book.full_hash()` after every diff.
 2. Same seed twice → identical final hash. Different seed → different hash.
-3. Applying the same diff twice is harmless (absolute values).
+3. Applying the same diff twice is harmless (absolute values); setting the same qty is a no-op.
 4. Deep levels (beyond top 20) never change after startup.
-5. A test that fails if anything other than `set_level` writes level storage (e.g. write a level directly, then assert the hash no longer matches `full_hash()`, proving the self-check would catch it).
-6. Uses `blake2b`, never built-in `hash()` (trap 1): the hash of a fixed book is a hard-coded constant in the test, so it's stable across processes.
+5. Writing through `book.levels` raises `TypeError`.
+6. Writing `book._levels` directly makes `book.hash != book.full_hash()` (the self-check would catch it).
+7. Uses `blake2b`, never built-in `hash()` (trap 1): the hash of a fixed book is a hard-coded constant, stable across processes.
 
 **Proof:** pushed to feed-recovery; `pytest`, `ruff check .`, `mypy --strict feed/` all green. Put the 100k-diff test's runtime in your commit message.
 
